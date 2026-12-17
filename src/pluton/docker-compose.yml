@@ -1,0 +1,204 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # Pluton: a self-hosted backup manager (Restic for encrypted
+    # incremental snapshots, Rclone for 70+ cloud storage
+    # providers) with a web UI. Packaged unmodified from the
+    # official plutonhq/pluton Docker Hub image, version-pinned
+    # to the 0.25.0 tag for amd64 and arm64 (verified from the
+    # Docker Hub tag API 2026-12-17; manifest digest
+    # sha256:338f36f3c132f27b916f1e919694fad357c9f0cc59c7185f6a06a4c76a079118;
+    # pushed 2026-12-02), not latest. Pluton is Apache-2.0
+    # licensed (see upstream-LICENSE.txt). One container, one
+    # published port: only the web UI (5173 inside the
+    # container) is published, at <NAS>:19459. No external
+    # database: the app state (SQLite database, settings, logs,
+    # rclone config) lives under /data in the TOS data folder
+    # (see below). Login is required (see the entrypoint
+    # wrapper): the documented setup needs USER_NAME /
+    # USER_PASSWORD / ENCRYPTION_KEY as environment variables,
+    # and this package generates them on first start instead of
+    # using any fixed default. The database file is
+    # /data/db/pluton.db (SQLite via better-sqlite3, WAL mode;
+    # confirmed from backend/src/db/index.ts by wave75-A).
+    image: plutonhq/pluton:0.25.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # /data is the app's private folder (upstream
+    # docker-compose mounts the pluton-data volume on /data).
+    # It holds the SQLite database (/data/db), the rclone
+    # configuration (/data/config/rclone.conf), logs
+    # (/data/logs), local backup repositories (/data/backups),
+    # restore/sync working areas and the generated login
+    # credentials (/data/credentials.txt, see the entrypoint
+    # wrapper). Mounting the TOS data folder keeps everything
+    # across restarts and upgrades. An empty data folder is
+    # safe: the app creates the database and its directories
+    # on first start (the image itself pre-creates them at
+    # build time, see the upstream Dockerfile).
+    # VOLUME-OWNER DESIGN NOTE (wave75-A finding): the image
+    # pre-creates the /data subdirectories owned by root at
+    # build time, and the app never chowns (no chown call in
+    # upstream source). If the TOS data folder is mounted
+    # root-owned, uid 1000 cannot create /data/db/pluton.db
+    # or write /data/config/rclone.conf (0600) and the app
+    # fails to start. The TOS side must therefore present
+    # the data folder owned by uid 1000 (or chown it at
+    # install time) -- this is the single known non-root
+    # obstacle and the live boot check must prove it is
+    # handled, not just that the binary runs as uid 1000.
+    # NOTE: the upstream compose also shows optional mounts
+    # for host folders to back up (e.g. /home/user/documents
+    # mounted read-only under /mnt) and for a local backup
+    # destination. This package deliberately mounts none of
+    # them: backups in this package cover only the TOS appdata
+    # folder, and no backup destination is configured until
+    # the user adds one in the UI. Backing up the whole NAS
+    # or other host paths is out of scope for this package;
+    # that limit is disclosed in the .lang and the Remarks.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__:/data
+    # Web UI only (5173 inside the container) at
+    # <NAS>:19459. This is the only published port.
+    ports:
+      - "19459:5173"
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      # HOME=/data is REQUIRED for non-root operation, not a nicety:
+      # the server is a pkg-packaged Node binary whose prelude calls
+      # uv_os_homedir at startup. uid 1000 has no /etc/passwd entry
+      # in the image, so without HOME the binary dies immediately
+      # with "uv_os_homedir returned ENOENT" (measured 2026-12-18 in
+      # the chroot harness; the wrapper had already generated
+      # credentials.txt correctly). Pointing HOME at the TOS data
+      # folder also keeps the pkg cache ($HOME/.cache) inside appdata.
+      - HOME=/data
+      # SERVER_PORT is fixed to the container port (5173).
+      # APP_URL is deliberately NOT set: the upstream default
+      # (http://localhost:5173) is only used for links the app
+      # generates (e.g. in notification e-mails). Setting it
+      # to a guessed NAS address would be wrong more often
+      # than right; the live boot check may revisit this.
+      - SERVER_PORT=5173
+      - NODE_ENV=production
+      - IS_DOCKER=true
+      # MAX_CONCURRENT_BACKUPS and SESSION_DURATION keep their
+      # upstream defaults (2 concurrent backups, 7-day login
+      # sessions). ALLOW_CUSTOM_RESTORE_PATH and
+      # ALLOW_FILE_BROWSER keep their upstream defaults (true):
+      # restores are confined to the container filesystem and
+      # only /data is mounted, so nothing outside the TOS data
+      # folder is reachable or persistent. DISABLE_EVENT_SCRIPTS
+      # keeps its upstream default (false): before/after-backup
+      # scripts run only when the user configures them.
+      # USER_NAME / USER_PASSWORD / ENCRYPTION_KEY are set by
+      # the entrypoint wrapper below, never here, so no secret
+      # is baked into this file (F10).
+    # user: "1000:1000" is DELIBERATE (V1 remediation) but
+    # CONDITIONAL on the live boot check (wave75-A). The
+    # upstream Dockerfile sets no USER (the image runs as root
+    # by default), so the compose pins the non-root uid 1000.
+    # The only writes the app needs are under /data (database,
+    # config, logs, local repositories, credentials file),
+    # which the TOS data folder provides. No privileged mode,
+    # host networking or device access is needed; /dev/fuse is
+    # NOT mounted (restic mount is an optional feature, not
+    # needed for scheduled backups). This non-root user is
+    # disclosed in the .lang in all 26 languages and in the
+    # submission Remarks. (Live boot check must still confirm
+    # the app starts and writes as uid 1000 with the chroot
+    # harness: the image WORKDIR /app and the pre-created
+    # /data subdirectories are root-owned in the image, so
+    # the check must prove the mounted /data folder is what
+    # the app writes to, that the restic/rclone child
+    # processes also run as uid 1000, and that no step
+    # chowns, setuids or binds a privileged port. If uid 1000
+    # cannot start the app, switch to user: "0:0" AND file a
+    # formal root exemption application first -- a descript
+    # declaration alone is not an exemption -- and rewrite
+    # every non-root statement in the .lang and Remarks.)
+    user: "1000:1000"
+    # Entrypoint wrapper (same idiom as certimate / nanote /
+    # sparkybudget): the upstream setup requires USER_NAME,
+    # USER_PASSWORD and ENCRYPTION_KEY as environment
+    # variables (ENCRYPTION_KEY at least 12 characters), and
+    # the backend fails fast at import time when the server
+    # credentials are missing (backend/src/index.ts). There
+    # is no documented default login to fall back on, so this
+    # wrapper generates, on first start only, a random admin
+    # username (pluton- + 12 lowercase alphanumerics), a
+    # random 24-character password and a random 48-hex-char
+    # encryption key, stores them as /data/credentials.txt
+    # (mode 600, never printed to the log) and exports them
+    # to the server; on later starts the stored values are
+    # reused, so the login and -- critically -- the
+    # encryption key never change across restarts. Losing
+    # the encryption key makes existing backups
+    # unrestorable, so the file also says so. To rotate the
+    # credentials, stop the app, delete credentials.txt and
+    # start the app again (the old password and key are then
+    # lost, so copy the key somewhere safe first). The
+    # wrapper then execs the image's own binary (./pluton,
+    # WORKDIR /app).
+    # OPEN QUESTION for the live boot check (wave75-A): whether
+    # the env credentials seed the admin account once (then a
+    # password changed in the UI survives restarts) or are
+    # compared on every start (then a UI password change would
+    # be undone by a restart). Either way this wrapper is
+    # safe -- it always exports the same stored values -- but
+    # the answer decides what the README tells the user about
+    # changing the password. The image is debian:bookworm-slim
+    # based, so /bin/sh (dash) and the tools used here (tr,
+    # head, od, chmod, mv) exist in the image -- to be
+    # confirmed by the live boot check.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        if [ ! -s /data/credentials.txt ]; then
+          umask 077
+          {
+            echo "# Pluton login credentials, generated on first start."
+            echo "# Keep this file safe. The encryption key encrypts all"
+            echo "# backups: if you lose it, existing backups cannot be"
+            echo "# restored. To rotate, stop the app, delete this file"
+            echo "# and start the app again (the old password and key"
+            echo "# are then lost, so copy the key somewhere safe first)."
+            echo "USER_NAME=pluton-$(tr -dc 'a-z0-9' < /dev/urandom | head -c 12)"
+            echo "USER_PASSWORD=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24)"
+            echo "ENCRYPTION_KEY=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          } > /data/credentials.txt.tmp
+          chmod 600 /data/credentials.txt.tmp
+          mv /data/credentials.txt.tmp /data/credentials.txt
+        fi
+        set -a
+        . /data/credentials.txt
+        set +a
+        export USER_NAME USER_PASSWORD ENCRYPTION_KEY
+        exec ./pluton
+    # Healthcheck: the upstream docker-compose.yml ships this
+    # exact probe, and the backend source confirms the endpoint
+    # (backend/src/routes/health.ts): GET /api/health is a
+    # public endpoint (no auth) that answers 200
+    # {"status":"healthy"} when the SQLite database answers
+    # SELECT 1, and 503 otherwise. The image installs wget
+    # (upstream Dockerfile), so the probe uses wget --spider
+    # exactly as upstream does. CONDITIONAL: the live boot
+    # check must confirm that GET /api/health answers 200
+    # once the server is up. If the probe cannot be made to
+    # work, drop the healthcheck and declare a
+    # healthcheck_exemption in the AppSpec instead (same idiom
+    # as gatus).
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:5173/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+x-app-meta:
+  web:
+    port: 19459
+    protocol: http
