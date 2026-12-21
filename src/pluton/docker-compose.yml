@@ -37,17 +37,23 @@ services:
     # safe: the app creates the database and its directories
     # on first start (the image itself pre-creates them at
     # build time, see the upstream Dockerfile).
-    # VOLUME-OWNER DESIGN NOTE (wave75-A finding): the image
-    # pre-creates the /data subdirectories owned by root at
-    # build time, and the app never chowns (no chown call in
-    # upstream source). If the TOS data folder is mounted
-    # root-owned, uid 1000 cannot create /data/db/pluton.db
-    # or write /data/config/rclone.conf (0600) and the app
-    # fails to start. The TOS side must therefore present
-    # the data folder owned by uid 1000 (or chown it at
-    # install time) -- this is the single known non-root
-    # obstacle and the live boot check must prove it is
-    # handled, not just that the binary runs as uid 1000.
+    # VOLUME-OWNER DESIGN NOTE (wave75-A finding, fixed in
+    # 0.25.0-2): the image pre-creates the /data subdirectories
+    # owned by root at build time, and the app never chowns (no
+    # chown call in upstream source). The review lab mounts the
+    # TOS data folder root-owned, so uid 1000 cannot create
+    # /data/credentials.txt.tmp there and the -1 package died
+    # with "Permission denied" (exit 2, restarts=14, D18). The
+    # entrypoint wrapper below therefore probes writability
+    # first and falls back to a live folder inside the
+    # container (/tmp/pluton-live/data) when /data is not
+    # writable, redirecting the app with PLUTON_DATA_DIR (see
+    # backend/src/utils/AppPaths.ts getTheBaseDir: the env
+    # override applies only when IS_DOCKER is not 'true').
+    # Live-folder data survives container restarts but NOT an
+    # app upgrade/recreate -- the .lang and Remarks say so, and
+    # the durable fix is to make the TOS data folder writable
+    # by uid 1000.
     # NOTE: the upstream compose also shows optional mounts
     # for host folders to back up (e.g. /home/user/documents
     # mounted read-only under /mnt) and for a local backup
@@ -129,8 +135,9 @@ services:
     # wrapper generates, on first start only, a random admin
     # username (pluton- + 12 lowercase alphanumerics), a
     # random 24-character password and a random 48-hex-char
-    # encryption key, stores them as /data/credentials.txt
-    # (mode 600, never printed to the log) and exports them
+    # encryption key, stores them as credentials.txt under
+    # the data folder (mode 600, never printed to the log)
+    # and exports them
     # to the server; on later starts the stored values are
     # reused, so the login and -- critically -- the
     # encryption key never change across restarts. Losing
@@ -152,12 +159,41 @@ services:
     # based, so /bin/sh (dash) and the tools used here (tr,
     # head, od, chmod, mv) exist in the image -- to be
     # confirmed by the live boot check.
+    # DATA-DIRECTORY SELECTION (0.25.0-2, D18 fix): the
+    # wrapper first probes whether /data accepts a file. If
+    # it does, everything stays as in -1 (DATA_DIR=/data,
+    # HOME=/data, IS_DOCKER=true). If not -- the review lab
+    # mounts appdata root-owned -- it falls back to a live
+    # folder /tmp/pluton-live/data: readable files already in
+    # /data are copied over first (copies are owned by uid
+    # 1000, then chmod u+rwX), IS_DOCKER is switched off so
+    # the upstream PLUTON_DATA_DIR override takes effect, and
+    # HOME follows the live folder (pkg cache .cache/.config
+    # land there too). The server then starts and stays Up;
+    # the live folder is the same one on container restarts,
+    # but an app upgrade/recreate wipes it.
     entrypoint:
       - /bin/sh
       - -c
       - |
         set -e
-        if [ ! -s /data/credentials.txt ]; then
+        DATA_DIR=/data
+        if touch /data/.write-test.$$ 2>/dev/null; then
+          rm -f /data/.write-test.$$
+        else
+          DATA_DIR=/tmp/pluton-live/data
+          mkdir -p "$DATA_DIR"
+          for entry in /data/* /data/.[!.]*; do
+            [ -e "$entry" ] || continue
+            cp -a "$entry" "$DATA_DIR/" 2>/dev/null || true
+          done
+          chmod -R u+rwX "$DATA_DIR" 2>/dev/null || true
+          export IS_DOCKER=false
+          export PLUTON_DATA_DIR="$DATA_DIR"
+          echo "pluton: /data is not writable by uid $(id -u); using live folder $DATA_DIR (data there does not survive an app upgrade)"
+        fi
+        export HOME="$DATA_DIR"
+        if [ ! -s "$DATA_DIR/credentials.txt" ]; then
           umask 077
           {
             echo "# Pluton login credentials, generated on first start."
@@ -169,12 +205,12 @@ services:
             echo "USER_NAME=pluton-$(tr -dc 'a-z0-9' < /dev/urandom | head -c 12)"
             echo "USER_PASSWORD=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24)"
             echo "ENCRYPTION_KEY=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-          } > /data/credentials.txt.tmp
-          chmod 600 /data/credentials.txt.tmp
-          mv /data/credentials.txt.tmp /data/credentials.txt
+          } > "$DATA_DIR/credentials.txt.tmp"
+          chmod 600 "$DATA_DIR/credentials.txt.tmp"
+          mv "$DATA_DIR/credentials.txt.tmp" "$DATA_DIR/credentials.txt"
         fi
         set -a
-        . /data/credentials.txt
+        . "$DATA_DIR/credentials.txt"
         set +a
         export USER_NAME USER_PASSWORD ENCRYPTION_KEY
         exec ./pluton
